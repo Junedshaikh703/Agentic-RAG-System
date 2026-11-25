@@ -47,6 +47,8 @@ def grade_chunks(question: str, chunks: list[RetrievedChunk]) -> CRAGEvaluation:
             temperature=0.0,
         )
         parsed = json.loads(result.get("text", "{}"))
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed and isinstance(parsed[0], dict) else {}
         return CRAGEvaluation(
             relevance_score=float(parsed.get("relevance_score", 0.0)),
             relevance_label=parsed.get("relevance_label", ""),

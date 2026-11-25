@@ -1094,32 +1094,76 @@ def _eval_dashboard_section() -> None:
     # Aggregate header
     # -------------------------------------------------------------------------
     agg = latest_data.get("aggregate") or {}
+    prev_agg = (prev_data.get("aggregate") or {}) if prev_data else {}
     n_scored = agg.get("evaluated", len(latest_data.get("rows", [])))
     n_skipped = len(latest_data.get("skipped", []))
 
+    def _agg_delta(key: str, fmt: str = "+.2f", suffix: str = "") -> str | None:
+        if not prev_data:
+            return None
+        curr_v = agg.get(key)
+        prev_v = prev_agg.get(key)
+        if isinstance(curr_v, (int, float)) and isinstance(prev_v, (int, float)):
+            return f"{curr_v - prev_v:{fmt}}{suffix}"
+        return None
+
+    st.markdown("##### 🎯 Quality Metrics (RAGAS)")
     m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Faithfulness", f"{agg.get('faithfulness', 0):.2f}")
-    m2.metric("Ctx Precision", f"{agg.get('context_precision', 0):.2f}")
-    m3.metric("Ctx Recall", f"{agg.get('context_recall', 0):.2f}")
-    m4.metric("Ans Relevancy", f"{agg.get('answer_relevancy', 0):.2f}")
+    m1.metric(
+        "Faithfulness",
+        f"{(agg.get('faithfulness') or 0):.2f}",
+        delta=_agg_delta("faithfulness"),
+    )
+    m2.metric(
+        "Ctx Precision",
+        f"{(agg.get('context_precision') or 0):.2f}",
+        delta=_agg_delta("context_precision"),
+    )
+    m3.metric(
+        "Ctx Recall",
+        f"{(agg.get('context_recall') or 0):.2f}",
+        delta=_agg_delta("context_recall"),
+    )
+    m4.metric(
+        "Ans Relevancy",
+        f"{(agg.get('answer_relevancy') or 0):.2f}",
+        delta=_agg_delta("answer_relevancy"),
+    )
     m5.metric("Scored / Skipped", f"{n_scored} / {n_skipped}")
 
-    # If comparing with a previous run, show the deltas
-    if prev_data:
-        prev_agg = prev_data.get("aggregate") or {}
+    st.markdown("##### ⚡ Efficiency & Workload Metrics")
+    e1, e2, e3, e4 = st.columns(4)
+    avg_lat = agg.get("avg_latency_ms")
+    avg_cpu = agg.get("avg_cpu_time_ms")
+    avg_llm = agg.get("avg_llm_calls")
+    sum_llm = agg.get("sum_llm_calls")
+    avg_tok = agg.get("avg_total_tokens")
+    sum_tok = agg.get("sum_total_tokens")
 
-        def _delta(a: float, b: float) -> str:
-            d = a - b
-            sign = "+" if d >= 0 else ""
-            return f"{sign}{d:.2f}"
-
-        st.caption(
-            f"vs previous: "
-            f"faith {_delta(agg.get('faithfulness', 0), prev_agg.get('faithfulness', 0))} · "
-            f"prec {_delta(agg.get('context_precision', 0), prev_agg.get('context_precision', 0))} · "
-            f"recall {_delta(agg.get('context_recall', 0), prev_agg.get('context_recall', 0))} · "
-            f"ans_rel {_delta(agg.get('answer_relevancy', 0), prev_agg.get('answer_relevancy', 0))}"
-        )
+    e1.metric(
+        "Avg Latency",
+        f"{avg_lat:.1f} ms" if isinstance(avg_lat, (int, float)) else "—",
+        delta=_agg_delta("avg_latency_ms", "+.1f", " ms"),
+        delta_color="inverse",
+    )
+    e2.metric(
+        "Avg CPU Time",
+        f"{avg_cpu:.1f} ms" if isinstance(avg_cpu, (int, float)) else "—",
+        delta=_agg_delta("avg_cpu_time_ms", "+.1f", " ms"),
+        delta_color="inverse",
+    )
+    e3.metric(
+        "Avg LLM Calls / Query",
+        f"{avg_llm:.2f} (total: {sum_llm})" if isinstance(avg_llm, (int, float)) else "—",
+        delta=_agg_delta("avg_llm_calls", "+.2f"),
+        delta_color="inverse",
+    )
+    e4.metric(
+        "Avg Tokens / Query",
+        f"{avg_tok:.0f} (total: {sum_tok})" if isinstance(avg_tok, (int, float)) else "—",
+        delta=_agg_delta("avg_total_tokens", "+.0f"),
+        delta_color="inverse",
+    )
 
     st.markdown("---")
 
@@ -1168,15 +1212,19 @@ def _eval_dashboard_section() -> None:
             continue
 
         ragas = r.get("ragas_metrics") or {}
+        eff = r.get("efficiency_metrics") or {}
         prev_r = prev_rows_by_id.get(r.get("id"))
         prev_ragas = (prev_r or {}).get("ragas_metrics") or {}
+        prev_eff = (prev_r or {}).get("efficiency_metrics") or {}
 
-        def _delta_cell(curr: Any, prev: Any) -> str:
-            if not prev_data or not isinstance(curr, (int, float)) or not isinstance(prev, (int, float)):
-                return _fmt(curr)
+        def _delta_cell(curr: Any, prev: Any, decimals: int = 2) -> str:
+            if not isinstance(curr, (int, float)):
+                return "—"
+            if not prev_data or not isinstance(prev, (int, float)):
+                return f"{curr:.{decimals}f}"
             diff = curr - prev
             sign = "↑" if diff > 0 else ("↓" if diff < 0 else "·")
-            return f"{curr:.2f} ({sign}{abs(diff):.2f})"
+            return f"{curr:.{decimals}f} ({sign}{abs(diff):.{decimals}f})"
 
         table_rows.append({
             "ID": r.get("id", ""),
@@ -1188,6 +1236,10 @@ def _eval_dashboard_section() -> None:
             "Prec": _delta_cell(ragas.get("context_precision"), prev_ragas.get("context_precision")),
             "Recall": _delta_cell(ragas.get("context_recall"), prev_ragas.get("context_recall")),
             "Ans Rel": _delta_cell(ragas.get("answer_relevancy"), prev_ragas.get("answer_relevancy")),
+            "Latency (ms)": _delta_cell(eff.get("latency_ms"), prev_eff.get("latency_ms"), decimals=1),
+            "CPU (ms)": _delta_cell(eff.get("cpu_time_ms"), prev_eff.get("cpu_time_ms"), decimals=1),
+            "LLM Calls": _delta_cell(eff.get("llm_calls"), prev_eff.get("llm_calls"), decimals=0),
+            "Tokens": _delta_cell(eff.get("total_tokens"), prev_eff.get("total_tokens"), decimals=0),
         })
 
     if include_skipped:
@@ -1204,6 +1256,10 @@ def _eval_dashboard_section() -> None:
                 "Prec": "—",
                 "Recall": "—",
                 "Ans Rel": "—",
+                "Latency (ms)": "—",
+                "CPU (ms)": "—",
+                "LLM Calls": "—",
+                "Tokens": "—",
             })
 
     st.caption(f"Showing **{len(table_rows)}** goldens.")
@@ -1239,8 +1295,10 @@ def _eval_dashboard_section() -> None:
         return
 
     ragas = sel_row.get("ragas_metrics") or {}
+    eff = sel_row.get("efficiency_metrics") or {}
     prev_sel = prev_rows_by_id.get(sel_id) or {}
     prev_ragas = prev_sel.get("ragas_metrics") or {}
+    prev_eff = prev_sel.get("efficiency_metrics") or {}
 
     # Header card
     with st.container(border=True):
@@ -1270,6 +1328,23 @@ def _eval_dashboard_section() -> None:
     _metric_card(s2, "Ctx Precision", "context_precision")
     _metric_card(s3, "Ctx Recall", "context_recall")
     _metric_card(s4, "Ans Relevancy", "answer_relevancy")
+
+    # Efficiency cards for the selected question
+    ec1, ec2, ec3, ec4 = st.columns(4)
+    def _eff_card(col, label, key, fmt=".1f", suffix=""):
+        curr = eff.get(key)
+        prev = prev_eff.get(key) if prev_data else None
+        if isinstance(curr, (int, float)):
+            delta = None
+            if isinstance(prev, (int, float)):
+                delta = f"{curr - prev:+{fmt}}{suffix} vs prev"
+            col.metric(label, f"{curr:{fmt}}{suffix}", delta=delta, delta_color="inverse")
+        else:
+            col.metric(label, "—")
+    _eff_card(ec1, "Latency", "latency_ms", fmt=".1f", suffix=" ms")
+    _eff_card(ec2, "CPU Time", "cpu_time_ms", fmt=".1f", suffix=" ms")
+    _eff_card(ec3, "LLM Calls", "llm_calls", fmt=".0f")
+    _eff_card(ec4, "Total Tokens", "total_tokens", fmt=".0f")
 
     # Tabs for inspection
     tabs = st.tabs(["📝 Answer", "📚 Retrieved Contexts", "🎯 Sources & Keywords", "🧾 Raw JSON"])

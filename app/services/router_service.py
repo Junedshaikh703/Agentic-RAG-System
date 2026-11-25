@@ -67,6 +67,8 @@ def classify_intent(question: str) -> Intent:
         )
         raw_text = response.get("text", "")
         parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed and isinstance(parsed[0], dict) else {}
         intent = parsed.get("intent", "")
 
         if intent in ("sql", "rag", "hybrid"):

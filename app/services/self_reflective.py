@@ -78,6 +78,8 @@ def reflect_on_answer(
             temperature=0.0,
         )
         parsed = json.loads(response["text"])
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed and isinstance(parsed[0], dict) else {}
         return ReflectionResult(**parsed)
     except Exception as exc:
         logging.error("Reflection failed: %s", exc)

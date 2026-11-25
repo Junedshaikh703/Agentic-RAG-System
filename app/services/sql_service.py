@@ -103,6 +103,8 @@ class SQLService:
         if text.startswith("```"):
             text = "\n".join(text.splitlines()[1:-1]).strip()
         data = json.loads(text)
+        if isinstance(data, list):
+            data = data[0] if data and isinstance(data[0], dict) else {}
         payload = {
             "sql": data.get("sql", ""),
             "explanation": data.get("explanation", ""),
