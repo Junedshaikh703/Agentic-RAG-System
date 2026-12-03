@@ -315,7 +315,8 @@ def generate_answer(state: GraphState) -> dict:
         chunk.model_dump() for chunk in response.metadata.retrieved_chunks
     ]
     meta_dict = response.metadata.model_dump()
-    meta_dict["flags"] = flags
+    if not meta_dict.get("adaptive"):
+        meta_dict["flags"] = flags
     meta_dict["retrieval_status"] = state.get("retrieval_status", "success")
 
     return {

@@ -79,7 +79,12 @@ class Reranker:
         scores = cast("list[float]", model.predict(pairs))
 
         scored = [
-            RetrievedChunk(text=chunk.text, source=chunk.source, score=float(score))
+            RetrievedChunk(
+                text=chunk.text,
+                source=chunk.source,
+                score=float(score),
+                page_number=chunk.page_number,
+            )
             for chunk, score in zip(chunks, scores, strict=True)
         ]
         scored.sort(key=lambda x: x.score, reverse=True)
@@ -111,6 +116,7 @@ class Reranker:
                     text=chunk.text,
                     source=chunk.source,
                     score=float(item.relevance_score),
+                    page_number=chunk.page_number,
                 )
             )
         return reranked

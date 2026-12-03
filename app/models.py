@@ -54,6 +54,14 @@ class ResponseMetadata(BaseModel):
     sql_rows: list[dict] | None = None
     flags: dict | None = None
     cost_saved_usd: float = 0.0
+    adaptive: bool = False
+    planner_config: dict | None = None
+    final_config: dict | None = None
+    retrieval_attempts: int = 1
+    crag_invocations: int = 0
+    crag_used_web: bool = False
+    evidence_verdict: str | None = None
+    evidence_score: float | None = None
 
 
 class PendingSQLBlock(BaseModel):
@@ -85,6 +93,7 @@ class QueryRequest(BaseModel):
     search_mode: Literal["dense", "sparse", "hybrid"] = "dense"
     enable_crag: bool = True
     enable_self_reflective: bool = False
+    adaptive: bool = False
 
     @field_validator("question")
     @classmethod

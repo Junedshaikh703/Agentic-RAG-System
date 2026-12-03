@@ -77,6 +77,7 @@ async def query(
         "enable_hyde": body.enable_hyde,
         "enable_crag": body.enable_crag,
         "enable_self_reflective": body.enable_self_reflective,
+        "adaptive": body.adaptive,
     }
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}

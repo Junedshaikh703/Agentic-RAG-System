@@ -148,7 +148,8 @@ def main() -> None:
         print(
             f"[{idx}/{total_goldens}] OK   {g.id} ({g.demonstrates_feature}, intent={g.intent}) | "
             f"latency={latency_ms:.1f}ms | cpu={cpu_time_ms:.1f}ms | "
-            f"llm_calls={llm_stats['llm_calls']} | tokens={llm_stats['total_tokens']}"
+            f"llm_calls={llm_stats['llm_calls']} | tokens={llm_stats['total_tokens']} | "
+            f"attempts={resp.metadata.retrieval_attempts} | crag={resp.metadata.crag_invocations}"
         )
 
         row_entry = {
@@ -170,6 +171,18 @@ def main() -> None:
                 "prompt_tokens": int(llm_stats["prompt_tokens"]),
                 "completion_tokens": int(llm_stats["completion_tokens"]),
                 "total_tokens": int(llm_stats["total_tokens"]),
+                "retrieval_attempts": int(resp.metadata.retrieval_attempts),
+                "crag_invocations": int(resp.metadata.crag_invocations),
+                "crag_used_web": bool(resp.metadata.crag_used_web),
+            },
+            "adaptive_metadata": {
+                "adaptive": bool(resp.metadata.adaptive),
+                "planner_config": resp.metadata.planner_config,
+                "final_config": resp.metadata.final_config,
+                "evidence_verdict": resp.metadata.evidence_verdict,
+                "evidence_score": resp.metadata.evidence_score,
+                "reflection_iterations": resp.metadata.reflection_iterations,
+                "refined_question": resp.metadata.refined_question,
             },
             "ragas_metrics": {},
             "forbidden_check": forbidden_keywords_check(

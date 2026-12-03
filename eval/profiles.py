@@ -57,4 +57,8 @@ PROFILES: dict[str, dict] = {
         "enable_self_reflective": True,
         "top_k": 5,
     },
+    "adaptive": {
+        "adaptive": True,
+        "top_k": 5,
+    },
 }

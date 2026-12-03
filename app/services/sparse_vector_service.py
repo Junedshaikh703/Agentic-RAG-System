@@ -60,19 +60,32 @@ def fuse_rrf(
     result_lists: list[list[RetrievedChunk]],
     rrf_k: int = 60,
 ) -> list[RetrievedChunk]:
-    """Fuse multiple ranked result lists using Reciprocal Rank Fusion."""
+    """Fuse multiple ranked result lists using Reciprocal Rank Fusion while preserving metadata."""
+    import re
+
     scores: dict[str, float] = {}
     meta: dict[str, dict] = {}
 
     for result_list in result_lists:
         for rank, chunk in enumerate(result_list):
-            key = chunk.text
+            key = re.sub(r"\s+", " ", chunk.text.strip())
             scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank + 1)
             if key not in meta:
-                meta[key] = {"text": chunk.text, "source": chunk.source}
+                meta[key] = {
+                    "text": chunk.text,
+                    "source": chunk.source,
+                    "page_number": chunk.page_number,
+                }
+            elif meta[key].get("page_number") is None and chunk.page_number is not None:
+                meta[key]["page_number"] = chunk.page_number
 
     return [
-        RetrievedChunk(text=text, source=meta[text]["source"], score=score)
-        for text, score in sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        RetrievedChunk(
+            text=meta[key]["text"],
+            source=meta[key]["source"],
+            score=score,
+            page_number=meta[key].get("page_number"),
+        )
+        for key, score in sorted(scores.items(), key=lambda x: x[1], reverse=True)
     ]
     

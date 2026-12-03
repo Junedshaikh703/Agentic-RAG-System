@@ -15,6 +15,8 @@ EFFICIENCY_KEYS = [
     "cpu_time_ms",
     "llm_calls",
     "total_tokens",
+    "retrieval_attempts",
+    "crag_invocations",
 ]
 
 
@@ -43,7 +45,7 @@ def aggregate(rows: list[dict]) -> dict:
             if r.get("efficiency_metrics") and _is_valid_num(r["efficiency_metrics"].get(k))
         ]
         out[f"avg_{k}"] = round(mean(vals), 2) if vals else None
-        if k in ("llm_calls", "total_tokens"):
+        if k in ("llm_calls", "total_tokens", "retrieval_attempts", "crag_invocations"):
             out[f"sum_{k}"] = int(sum(vals)) if vals else 0
 
     return out
