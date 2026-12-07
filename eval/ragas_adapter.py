@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -40,6 +41,7 @@ METRIC_NAMES = ("faithfulness", "context_precision", "context_recall", "answer_r
 # Pacer lock for free-tier Ragas judge calls (Groq 30 RPM => ~2.1s between calls)
 _judge_lock = threading.Lock()
 _last_judge_call = 0.0
+_tpd_exhausted_models: set[str] = set()
 
 
 def _pace_judge(interval_sec: float) -> None:
@@ -50,6 +52,14 @@ def _pace_judge(interval_sec: float) -> None:
         if wait > 0:
             time.sleep(wait)
         _last_judge_call = time.monotonic()
+
+
+def _clean_judge_content(content: str) -> str:
+    """Strip reasoning-model <think>...</think> blocks so Ragas JSON parsers succeed cleanly."""
+    cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0].strip()
+    return cleaned or content.strip()
 
 
 class GroqRagasChatModel(BaseChatModel):
@@ -69,27 +79,40 @@ class GroqRagasChatModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
-        # Pace requests to stay smoothly within Groq free tier (30 RPM)
-        _pace_judge(2.1)
+        # Pace requests smoothly to stay within Groq free-tier RPM and TPM limits
+        _pace_judge(3.2)
         primary = "openai/gpt-oss-120b" if "llama-3.3" in self.model_name else self.model_name
-        models_to_try = [primary, "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+        models_to_try = list(dict.fromkeys([primary, "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]))
+        # Skip models already known to have hit their daily TPD limit (unless all are marked)
+        with _judge_lock:
+            active_models = [m for m in models_to_try if m not in _tpd_exhausted_models]
+        if not active_models:
+            active_models = models_to_try
+
         last_exc: Exception | None = None
-        for m in dict.fromkeys(models_to_try):
+        for m in active_models:
             try:
                 client = ChatOpenAI(
                     api_key=settings.groq_api_key,  # type: ignore[arg-type]
                     base_url="https://api.groq.com/openai/v1",
                     model=m,
                     temperature=self.temperature,
-                    max_retries=3,
-                    timeout=120,
+                    max_retries=1,
+                    timeout=60,
                 )
                 res = client.invoke(messages, stop=stop)
-                content = res.content if isinstance(res.content, str) else str(res.content)
+                raw = res.content if isinstance(res.content, str) else str(res.content)
+                content = _clean_judge_content(raw)
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content=content))])
             except Exception as exc:
                 last_exc = exc
-                time.sleep(2.0)
+                err_text = str(exc).lower()
+                if "tokens per day" in err_text or "(tpd)" in err_text:
+                    with _judge_lock:
+                        _tpd_exhausted_models.add(m)
+                    logger.warning("Groq model %s hit daily TPD limit; failing over to next model", m)
+                else:
+                    time.sleep(2.0)
                 continue
         raise RuntimeError(f"Groq Ragas judge failed across models: {last_exc}") from last_exc
 
@@ -184,7 +207,7 @@ def run(rows: list[dict]) -> list[dict]:
         metrics=METRICS,
         llm=_get_ragas_llm(),
         embeddings=_get_ragas_embeddings(),
-        run_config=RunConfig(max_workers=2, timeout=240, max_retries=5),
+        run_config=RunConfig(max_workers=1, timeout=180, max_retries=3),
         show_progress=True,
     )
     raw_records = result.to_pandas().to_dict(orient="records")

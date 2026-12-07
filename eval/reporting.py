@@ -67,6 +67,9 @@ def print_table(payload: dict) -> None:
         "|----|---------|-------|----------|------------|---------|------------|--------|-----------|--------|-----------|"
     )
 
+    def _fmt_metric(val: object) -> str:
+        return f"{float(val):.2f}" if _is_valid_num(val) else "—"
+
     for r in payload["rows"]:
         m = r.get("ragas_metrics") or {}
         eff = r.get("efficiency_metrics") or {}
@@ -77,10 +80,10 @@ def print_table(payload: dict) -> None:
         )
         print(
             f"| {r['id']} | {r['demonstrates_feature']} | "
-            f"{(m.get('faithfulness') or 0):.2f} | "
-            f"{(m.get('context_precision') or 0):.2f} | "
-            f"{(m.get('context_recall') or 0):.2f} | "
-            f"{(m.get('answer_relevancy') or 0):.2f} | "
+            f"{_fmt_metric(m.get('faithfulness'))} | "
+            f"{_fmt_metric(m.get('context_precision'))} | "
+            f"{_fmt_metric(m.get('context_recall'))} | "
+            f"{_fmt_metric(m.get('answer_relevancy'))} | "
             f"{eff.get('latency_ms', 0):.1f} | "
             f"{eff.get('cpu_time_ms', 0):.1f} | "
             f"{eff.get('llm_calls', 0)} | "

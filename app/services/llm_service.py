@@ -141,11 +141,22 @@ def _generate(
         response_mime_type="application/json" if json_mode else None,
     )
 
-    response = gemini_client.models.generate_content(
-        model=model,
-        contents=user_message,
-        config=config,
-    )
+    attempt_start = time.monotonic()
+    try:
+        response = gemini_client.models.generate_content(
+            model=model,
+            contents=user_message,
+            config=config,
+        )
+    except Exception as exc:
+        if is_retryable_error(exc):
+            failed_ms = (time.monotonic() - attempt_start) * 1000.0
+            current_metrics = _llm_metrics_ctx.get()
+            if current_metrics is not None:
+                current_metrics["rate_limit_sleep_ms"] = (
+                    float(current_metrics.get("rate_limit_sleep_ms", 0.0)) + failed_ms
+                )
+        raise
 
     text = response.text or ""
 

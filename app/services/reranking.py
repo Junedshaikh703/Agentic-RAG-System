@@ -1,4 +1,5 @@
 import logging
+import threading
 from typing import cast
 
 from langsmith import traceable
@@ -9,6 +10,17 @@ from app.models import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
+_CACHE_LOCK = threading.Lock()
+_LOCAL_MODEL_CACHE: dict[str, object] = {}
+_VOYAGE_CLIENT_CACHE: dict[str, object] = {}
+
+
+def clear_reranker_cache() -> None:
+    """Clear cached reranker models and clients (mainly for tests)."""
+    with _CACHE_LOCK:
+        _LOCAL_MODEL_CACHE.clear()
+        _VOYAGE_CLIENT_CACHE.clear()
+
 
 class Reranker:
     def __init__(self) -> None:
@@ -18,18 +30,30 @@ class Reranker:
 
     def _load_local_model(self) -> object:
         if self._local_model is None:
-            from sentence_transformers import CrossEncoder
+            model_name = settings.reranker_model
+            with _CACHE_LOCK:
+                cached = _LOCAL_MODEL_CACHE.get(model_name)
+                if cached is None:
+                    from sentence_transformers import CrossEncoder
 
-            self._local_model = CrossEncoder(settings.reranker_model)
+                    cached = CrossEncoder(model_name)
+                    _LOCAL_MODEL_CACHE[model_name] = cached
+                self._local_model = cached
         return self._local_model
 
     def _load_voyage_client(self) -> object:
         if self._voyage_client is None:
-            import voyageai
-
             if not settings.voyage_api_key:
                 raise ValueError("Voyage API key is required for voyage reranker backend")
-            self._voyage_client = voyageai.Client(api_key=settings.voyage_api_key)
+            api_key = settings.voyage_api_key
+            with _CACHE_LOCK:
+                cached = _VOYAGE_CLIENT_CACHE.get(api_key)
+                if cached is None:
+                    import voyageai
+
+                    cached = voyageai.Client(api_key=api_key)
+                    _VOYAGE_CLIENT_CACHE[api_key] = cached
+                self._voyage_client = cached
         return self._voyage_client
 
     

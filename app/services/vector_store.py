@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 
 from langsmith import traceable
@@ -21,6 +22,18 @@ from app.models import RetrievedChunk
 
 VECTOR_SIZE = 1536
 SCROLL_BATCH_SIZE = 256
+
+_SPARSE_INDEX_LOCK = threading.Lock()
+_SPARSE_INDEX_CACHE: dict[str, object] = {}
+
+
+def invalidate_sparse_index_cache(collection_name: str | None = None) -> None:
+    """Invalidate cached TF-IDF sparse index after corpus mutations."""
+    with _SPARSE_INDEX_LOCK:
+        if collection_name is None:
+            _SPARSE_INDEX_CACHE.clear()
+        else:
+            _SPARSE_INDEX_CACHE.pop(collection_name, None)
 
 
 def get_client() -> QdrantClient:
@@ -202,6 +215,9 @@ def upsert_chunks(
         import logging
         logging.getLogger(__name__).info(logger_message)
 
+    # Corpus changed: invalidate cached in-memory TF-IDF index for this collection.
+    invalidate_sparse_index_cache(settings.qdrant_collection)
+
 
 @traceable(name="Qdrant_Dense_Search", run_type="retriever")
 def search(
@@ -256,6 +272,17 @@ def _build_sparse_index():
     return sparse_index
 
 
+def _get_sparse_index():
+    """Return process-cached SparseVectorIndex for the active Qdrant collection."""
+    collection = settings.qdrant_collection
+    with _SPARSE_INDEX_LOCK:
+        cached = _SPARSE_INDEX_CACHE.get(collection)
+        if cached is None:
+            cached = _build_sparse_index()
+            _SPARSE_INDEX_CACHE[collection] = cached
+        return cached
+
+
 @traceable(name="TFIDF_Sparse_Search", run_type="retriever")
 def sparse_search(
     query_text: str,
@@ -263,7 +290,7 @@ def sparse_search(
 ) -> list[RetrievedChunk]:
     """Pure sparse search using TF-IDF."""
 
-    sparse_index = _build_sparse_index()
+    sparse_index = _get_sparse_index()
 
     return sparse_index.search(
         query_text,
@@ -287,7 +314,7 @@ def hybrid_search(
         top_k=sparse_top_k,
     )
 
-    sparse_index = _build_sparse_index()
+    sparse_index = _get_sparse_index()
 
     sparse_results = sparse_index.search(
         query_text,

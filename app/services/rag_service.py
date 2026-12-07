@@ -57,6 +57,9 @@ Available retrieval parameters:
 5. "enable_self_reflective" (boolean):
    - Set true ONLY when the question is ultra-short, incomplete, or overly vague/broad (e.g., "explain", "what is wrong", "Tell me about pods", "Tell me about incidents").
    - Set false for clear, specific questions.
+6. "search_query" (string or null):
+   - Set to null for ALL clear, specific questions (including external/out-of-corpus questions where enable_crag is true).
+   - ONLY when enable_self_reflective is true (ultra-short, vague, or ambiguous input lacking Kubernetes context), provide a brief domain-grounded Kubernetes IT-Operations/SRE search query so internal document retrieval searches relevant Kubernetes docs instead of generic noise.
 
 Respond ONLY with a valid JSON object matching this exact schema:
 {
@@ -65,6 +68,7 @@ Respond ONLY with a valid JSON object matching this exact schema:
   "enable_rerank": bool,
   "enable_crag": bool,
   "enable_self_reflective": bool,
+  "search_query": str | null,
   "reasoning": str
 }
 """
@@ -85,6 +89,7 @@ def plan_initial_retrieval(question: str) -> dict[str, Any]:
         "enable_rerank": True,
         "enable_crag": False,
         "enable_self_reflective": False,
+        "search_query": None,
         "reasoning": "Fallback default configuration (hybrid + rerank).",
     }
     if not question or not question.strip():
@@ -105,12 +110,23 @@ def plan_initial_retrieval(question: str) -> dict[str, Any]:
         if search_mode not in ("dense", "sparse", "hybrid"):
             search_mode = "hybrid"
 
+        enable_self_reflective = bool(parsed.get("enable_self_reflective", False))
+        enable_crag = bool(parsed.get("enable_crag", False))
+        raw_sq = parsed.get("search_query")
+        # Only allow domain-grounded search_query for vague self-reflective queries (never external/clear ones)
+        search_query = (
+            raw_sq.strip()
+            if (enable_self_reflective and not enable_crag and isinstance(raw_sq, str) and raw_sq.strip())
+            else None
+        )
+
         return {
             "search_mode": search_mode,
             "enable_hyde": bool(parsed.get("enable_hyde", False)),
             "enable_rerank": bool(parsed.get("enable_rerank", True)),
-            "enable_crag": bool(parsed.get("enable_crag", False)),
-            "enable_self_reflective": bool(parsed.get("enable_self_reflective", False)),
+            "enable_crag": enable_crag,
+            "enable_self_reflective": enable_self_reflective,
+            "search_query": search_query,
             "reasoning": str(parsed.get("reasoning", "")),
         }
     except Exception:
@@ -174,6 +190,7 @@ def _execute_local_retrieval(
     enable_hyde: bool,
     enable_rerank: bool,
     final_top_k: int,
+    hyde_num_hypotheses: int | None = None,
 ) -> list[RetrievedChunk]:
     """Execute one local retrieval pass (Dense, Sparse, Hybrid, and/or HyDE) + optional Reranking.
 
@@ -184,16 +201,19 @@ def _execute_local_retrieval(
     retrieve_k = settings.reranker_initial_top_k if enable_rerank else final_top_k
 
     if enable_hyde:
-        hyde_chunks = HyDERetriever().retrieve(question, top_k=retrieve_k)
+        hyde_chunks = HyDERetriever(num_hypotheses=hyde_num_hypotheses).retrieve(
+            question, top_k=retrieve_k
+        )
         if search_mode == "hybrid":
             query_embedding = embed_texts([question])[0]
             hybrid_chunks = hybrid_search(query_embedding, question, top_k=retrieve_k)
-            chunks = fuse_rrf([hyde_chunks, hybrid_chunks], rrf_k=settings.rrf_k)[:retrieve_k]
+            # Keep all deduplicated fused candidates so Reranker scores both HyDE & Hybrid chunks
+            chunks = fuse_rrf([hyde_chunks, hybrid_chunks], rrf_k=settings.rrf_k)
         elif search_mode == "sparse":
             sparse_chunks = sparse_search(question, top_k=retrieve_k)
-            chunks = fuse_rrf([hyde_chunks, sparse_chunks], rrf_k=settings.rrf_k)[:retrieve_k]
+            chunks = fuse_rrf([hyde_chunks, sparse_chunks], rrf_k=settings.rrf_k)
         else:
-            chunks = hyde_chunks[:retrieve_k]
+            chunks = hyde_chunks
     elif search_mode == "sparse":
         chunks = sparse_search(question, top_k=retrieve_k)
     elif search_mode == "hybrid":
@@ -209,6 +229,65 @@ def _execute_local_retrieval(
         chunks = chunks[:final_top_k]
 
     return chunks
+
+
+def _execute_recovery_delta(
+    query: str,
+    initial_cfg: dict[str, Any],
+    recovery_cfg: dict[str, Any],
+    attempt1_chunks: list[RetrievedChunk],
+    final_top_k: int,
+    hyde_num_hypotheses: int | None = None,
+) -> list[RetrievedChunk]:
+    """Execute ONLY the missing retrieval delta for Attempt 2, fuse with Attempt 1,
+    and run Reranker at most once (eliminating duplicate hybrid_search, HyDE, and Reranker loads).
+    """
+    init_mode = str(initial_cfg.get("search_mode", "dense"))
+    init_hyde = bool(initial_cfg.get("enable_hyde", False))
+    init_rerank = bool(initial_cfg.get("enable_rerank", False))
+
+    rec_mode = str(recovery_cfg.get("search_mode", "hybrid"))
+    rec_hyde = bool(recovery_cfg.get("enable_hyde", False))
+    rec_rerank = bool(recovery_cfg.get("enable_rerank", True))
+    retrieve_k = settings.reranker_initial_top_k if rec_rerank else final_top_k
+
+    delta_lists: list[list[RetrievedChunk]] = []
+
+    # 1. Run HyDE ONLY if recovery adds HyDE and Attempt 1 did NOT already run HyDE
+    if rec_hyde and not init_hyde:
+        delta_lists.append(
+            HyDERetriever(num_hypotheses=hyde_num_hypotheses).retrieve(query, top_k=retrieve_k)
+        )
+
+    # 2. Run Sparse ONLY if recovery needs sparse/hybrid and Attempt 1 did NOT already run sparse/hybrid
+    needs_sparse = rec_mode in ("sparse", "hybrid")
+    had_sparse = init_mode in ("sparse", "hybrid")
+    if needs_sparse and not had_sparse:
+        delta_lists.append(sparse_search(query, top_k=retrieve_k))
+
+    # 3. Run Dense ONLY if recovery needs dense/hybrid and Attempt 1 didn't already fetch a full dense pool
+    needs_dense = rec_mode in ("dense", "hybrid")
+    had_full_dense = (init_mode in ("dense", "hybrid") or init_hyde) and init_rerank
+    if needs_dense and not had_full_dense:
+        query_embedding = embed_texts([query])[0]
+        delta_lists.append(search(query_embedding, top_k=retrieve_k))
+
+    # Fuse new delta candidates with Attempt 1 chunks (preserving all unique candidates for Reranker)
+    if attempt1_chunks:
+        delta_lists.append(attempt1_chunks)
+
+    if not delta_lists:
+        return attempt1_chunks[:final_top_k]
+
+    merged_candidates = (
+        fuse_rrf(delta_lists, rrf_k=settings.rrf_k)
+        if len(delta_lists) > 1
+        else delta_lists[0]
+    )
+
+    if rec_rerank and merged_candidates:
+        return Reranker().rerank(query, merged_candidates, top_k=final_top_k)
+    return merged_candidates[:final_top_k]
 
 
 @traceable(name="RAG_Retrieve_Pipeline", run_type="retriever")
@@ -269,28 +348,32 @@ def _retrieve(question: str, flags: dict | None = None) -> list[RetrievedChunk]:
         return chunks
 
     # -----------------------------------------------------------------------
-    # Adaptive Mode: Planner -> Attempt 1 -> Inspect -> Bounded Recovery -> CRAG
+    # Adaptive Mode: Planner -> Attempt 1 -> Inspect -> Bounded Delta Recovery -> CRAG
     # -----------------------------------------------------------------------
     planned_cfg = plan_initial_retrieval(question)
     active_cfg = dict(planned_cfg)
     active_cfg["top_k"] = final_top_k
 
+    # Use domain-grounded search_query ONLY when Planner flagged the query as vague (self-reflective)
+    effective_query = planned_cfg.get("search_query") or question
+
     # Propagate planner's self-reflection decision into flags dict if mutable
     if isinstance(flags, dict):
         flags["enable_self_reflective"] = bool(planned_cfg.get("enable_self_reflective", False))
 
-    # Attempt 1: Initial Local Retrieval
+    # Attempt 1: Initial Local Retrieval (Adaptive uses lightweight 1-hypothesis HyDE)
     retrieval_attempts = 1
     chunks = _execute_local_retrieval(
-        question=question,
+        question=effective_query,
         search_mode=active_cfg["search_mode"],
         enable_hyde=active_cfg["enable_hyde"],
         enable_rerank=active_cfg["enable_rerank"],
         final_top_k=final_top_k,
+        hyde_num_hypotheses=1,
     )
 
     # Evidence Inspection #1 (LLM-based answerability & sufficiency check via grade_chunks)
-    evaluation: CRAGEvaluation = grade_chunks(question, chunks)
+    evaluation: CRAGEvaluation = grade_chunks(effective_query, chunks)
     verdict = classify_evidence(evaluation)
     logger.info(
         "Adaptive Attempt 1 | mode={} hyde={} rerank={} | verdict={} score={:.2f}",
@@ -302,29 +385,22 @@ def _retrieve(question: str, flags: dict | None = None) -> list[RetrievedChunk]:
     )
 
     # Bounded Adaptive Recovery (Attempt 2):
-    # Run at most 1 additional local attempt if Attempt 1 evidence is not GOOD
+    # Run at most 1 additional delta local attempt if Attempt 1 evidence is not GOOD
     # and the Planner did not already classify the question as an external CRAG query.
     if verdict != "GOOD" and not planned_cfg.get("enable_crag", False):
         recovery_cfg = _select_recovery_config(active_cfg)
         if recovery_cfg is not None:
             retrieval_attempts = 2
-            chunks_attempt2 = _execute_local_retrieval(
-                question=question,
-                search_mode=recovery_cfg["search_mode"],
-                enable_hyde=recovery_cfg["enable_hyde"],
-                enable_rerank=recovery_cfg["enable_rerank"],
+            chunks_attempt2 = _execute_recovery_delta(
+                query=effective_query,
+                initial_cfg=active_cfg,
+                recovery_cfg=recovery_cfg,
+                attempt1_chunks=chunks,
                 final_top_k=final_top_k,
+                hyde_num_hypotheses=1,
             )
 
-            # Fuse Attempt 1 and Attempt 2 candidates before final reranking so partial evidence is not lost
-            if chunks and chunks_attempt2:
-                merged_candidates = fuse_rrf([chunks_attempt2, chunks], rrf_k=settings.rrf_k)
-                if recovery_cfg.get("enable_rerank", True):
-                    chunks_attempt2 = Reranker().rerank(question, merged_candidates, top_k=final_top_k)
-                else:
-                    chunks_attempt2 = merged_candidates[:final_top_k]
-
-            eval_attempt2 = grade_chunks(question, chunks_attempt2)
+            eval_attempt2 = grade_chunks(effective_query, chunks_attempt2)
             verdict_attempt2 = classify_evidence(eval_attempt2)
             logger.info(
                 "Adaptive Attempt 2 (Recovery) | mode={} hyde={} rerank={} | verdict={} score={:.2f}",
@@ -343,14 +419,24 @@ def _retrieve(question: str, flags: dict | None = None) -> list[RetrievedChunk]:
                 active_cfg.update(recovery_cfg)
 
     # Automatic CRAG Escalation (At most once per query, reusing `evaluation` without re-grading)
+    # Suppress automatic web search on vague (self_reflective=True, crag=False) queries so they
+    # remain anchored in the internal Kubernetes corpus rather than fetching generic dictionary pages.
     crag_executed = False
     used_web = False
+    is_vague_local_only = bool(planned_cfg.get("enable_self_reflective", False)) and not bool(
+        planned_cfg.get("enable_crag", False)
+    )
     should_escalate_crag = (
         verdict != "GOOD"
         and (
             bool(planned_cfg.get("enable_crag", False))
-            or retrieval_attempts >= 2
-            or _select_recovery_config(active_cfg) is None
+            or (
+                not is_vague_local_only
+                and (
+                    retrieval_attempts >= 2
+                    or _select_recovery_config(active_cfg) is None
+                )
+            )
         )
     )
 
@@ -358,7 +444,7 @@ def _retrieve(question: str, flags: dict | None = None) -> list[RetrievedChunk]:
         crag_executed = True
         active_cfg["enable_crag"] = True
         chunks, evaluation, used_web = crag_pipeline(
-            question=question,
+            question=effective_query,
             chunks=chunks,
             enable_crag=True,
             evaluation=evaluation,  # Reuses existing grade_chunks evaluation (0 duplicate LLM calls!)
@@ -408,7 +494,8 @@ def _generate(
     def _raw(q: str) -> str:
         return generate(system, f"{spotlighted}\n\nQuestion: {q}")["text"]
 
-    working_q = question
+    planner_cfg = telemetry.get("planner_config") or {}
+    working_q = planner_cfg.get("search_query") or question
     raw = _raw(working_q)
 
     # Self-RAG: reflect on the answer; refine the question and retry using prefetched chunks only.
